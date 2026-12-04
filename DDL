@@ -1,0 +1,123 @@
+DROP SCHEMA IF EXISTS helpdesk CASCADE;
+CREATE SCHEMA helpdesk;
+SET search_path TO helpdesk;
+
+-- ---------- Tabelas de dominio ----------
+CREATE TABLE departamento (
+    id_departamento INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(80) NOT NULL UNIQUE
+);
+
+CREATE TABLE especialidade (
+    id_especialidade INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(80) NOT NULL UNIQUE
+);
+
+CREATE TABLE categoria (
+    id_categoria INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(80) NOT NULL UNIQUE,
+    descricao VARCHAR(255)
+);
+
+CREATE TABLE prioridade (
+    id_prioridade INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(30) NOT NULL UNIQUE,
+    nivel SMALLINT NOT NULL UNIQUE CHECK (nivel > 0)
+);
+
+CREATE TABLE status_chamado (
+    id_status INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(30) NOT NULL UNIQUE
+);
+
+CREATE TABLE tipo_interacao (
+    id_tipo_interacao INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(30) NOT NULL UNIQUE
+);
+
+-- ---------- Pessoas e papeis ----------
+CREATE TABLE pessoa (
+    id_pessoa INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nome VARCHAR(120) NOT NULL,
+    email VARCHAR(120) NOT NULL UNIQUE,
+    telefone VARCHAR(20)
+);
+
+CREATE TABLE solicitante (
+    id_pessoa INTEGER PRIMARY KEY REFERENCES pessoa (id_pessoa),
+    id_departamento INTEGER NOT NULL REFERENCES departamento (id_departamento)
+);
+
+CREATE TABLE atendente (
+    id_pessoa INTEGER PRIMARY KEY REFERENCES pessoa (id_pessoa),
+    turno VARCHAR(20) NOT NULL
+        CHECK (turno IN ('MANHA', 'TARDE', 'NOITE'))
+);
+
+CREATE TABLE tecnico (
+    id_pessoa INTEGER PRIMARY KEY REFERENCES pessoa (id_pessoa),
+    id_especialidade INTEGER NOT NULL REFERENCES especialidade (id_especialidade)
+);
+
+-- ---------- Chamado e interacoes ----------
+CREATE TABLE chamado (
+    id_chamado INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    titulo VARCHAR(150) NOT NULL,
+    descricao TEXT NOT NULL,
+    id_solicitante INTEGER NOT NULL REFERENCES solicitante (id_pessoa),
+    id_atendente INTEGER NOT NULL REFERENCES atendente (id_pessoa),
+    id_tecnico INTEGER REFERENCES tecnico (id_pessoa),
+    id_categoria INTEGER NOT NULL REFERENCES categoria (id_categoria),
+    id_prioridade INTEGER NOT NULL REFERENCES prioridade (id_prioridade),
+    id_status INTEGER NOT NULL REFERENCES status_chamado (id_status),
+    data_abertura TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    data_atendimento TIMESTAMP,
+    data_encerramento TIMESTAMP,
+    CONSTRAINT ck_atendimento_apos_abertura
+        CHECK (data_atendimento IS NULL OR data_atendimento >= data_abertura),
+    CONSTRAINT ck_encerramento_apos_atendimento
+        CHECK (data_encerramento IS NULL
+               OR (data_atendimento IS NOT NULL
+                   AND data_encerramento >= data_atendimento))
+);
+
+CREATE TABLE interacao (
+    id_interacao INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_chamado INTEGER NOT NULL REFERENCES chamado (id_chamado),
+    id_tecnico INTEGER NOT NULL REFERENCES tecnico (id_pessoa),
+    id_tipo_interacao INTEGER NOT NULL REFERENCES tipo_interacao (id_tipo_interacao),
+    descricao TEXT NOT NULL,
+    data_hora TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ---------- Indices ----------
+CREATE INDEX idx_chamado_status      ON chamado (id_status);
+CREATE INDEX idx_chamado_abertura    ON chamado (data_abertura);
+CREATE INDEX idx_chamado_solicitante ON chamado (id_solicitante);
+CREATE INDEX idx_chamado_tecnico     ON chamado (id_tecnico);
+CREATE INDEX idx_interacao_chamado   ON interacao (id_chamado);
+
+CREATE FUNCTION fn_valida_chamado() RETURNS trigger AS $$
+DECLARE
+    v_status VARCHAR(30);
+BEGIN
+    SELECT nome INTO v_status FROM status_chamado WHERE id_status = NEW.id_status;
+
+    IF v_status = 'Aberto'
+       AND (NEW.data_atendimento IS NOT NULL OR NEW.data_encerramento IS NOT NULL) THEN
+        RAISE EXCEPTION 'Chamado Aberto nao pode ter data de atendimento ou de encerramento';
+    ELSIF v_status = 'Em atendimento'
+       AND (NEW.id_tecnico IS NULL OR NEW.data_atendimento IS NULL
+            OR NEW.data_encerramento IS NOT NULL) THEN
+        RAISE EXCEPTION 'Chamado Em atendimento exige tecnico e data de atendimento, sem data de encerramento';
+    ELSIF v_status = 'Resolvido'
+       AND (NEW.id_tecnico IS NULL OR NEW.data_encerramento IS NULL) THEN
+        RAISE EXCEPTION 'Chamado Resolvido exige tecnico e data de encerramento';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_valida_chamado
+    BEFORE INSERT OR UPDATE ON chamado
+    FOR EACH ROW EXECUTE FUNCTION fn_valida_chamado();
