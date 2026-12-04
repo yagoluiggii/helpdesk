@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Help Desk</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Help Desk</h1>
+  <nav id="abas">
+    <button data-aba="chamados" class="on">Chamados</button>
+    <button data-aba="historico">Histórico do chamado</button>
+    <button data-aba="mes">Chamados do mês</button>
+    <button data-aba="pessoas">Pessoas</button>
+    <button data-aba="novo">Abrir chamado</button>
+  </nav>
+</header>
+<main>
+  <p id="erro" role="alert" hidden></p>
+  <p id="ok" role="status" hidden></p>
+  <section id="chamados">
+    <div id="filtros"></div>
+    <div id="t-chamados"></div>
+  </section>
+  <section id="historico" hidden>
+    <label>Chamado <select id="sel"></select></label>
+    <div id="h-resumo"></div>
+    <h2>Interações, diagnósticos e soluções</h2>
+    <ol id="h-lista" class="tl"></ol>
+  </section>
+  <section id="mes" hidden>
+    <label>Mês de abertura <input type="month" id="mes-in"></label>
+    <button id="mes-bt">Buscar chamados</button>
+    <div id="t-mes"></div>
+  </section>
+  <section id="pessoas" hidden>
+    <h2>Solicitantes</h2><div id="t-sol"></div>
+    <h2>Atendentes (triagem)</h2><div id="t-ate"></div>
+    <h2>Técnicos de suporte</h2><div id="t-tec"></div>
+  </section>
+  <section id="novo" hidden>
+    <h2>Abrir chamado</h2>
+    <form id="form-chamado">
+      <label class="campo">Solicitante <select id="f-sol" name="id_solicitante" required></select></label>
+      <label class="campo">Atendente (triagem) <select id="f-ate" name="id_atendente" required></select></label>
+      <label class="campo">Categoria <select id="f-cat" name="id_categoria" required></select></label>
+      <label class="campo">Prioridade <select id="f-pri" name="id_prioridade" required></select></label>
+      <label class="campo">Título <input name="titulo" maxlength="150" required></label>
+      <label class="campo">Descrição <textarea name="descricao" rows="4" required></textarea></label>
+      <button id="f-bt" type="submit">Abrir chamado</button>
+    </form>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
