@@ -1,0 +1,223 @@
+import com.sun.net.httpserver.*;
+import java.io.*;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.sql.*;
+import java.util.*;
+
+/** Help Desk: servidor HTTP (JDK) + JDBC/PostgreSQL. Sem frameworks. */
+public class Main {
+    static final String URL  = env("DB_URL", "jdbc:postgresql://localhost:5433/helpdesk?currentSchema=helpdesk");
+    static final String USER = env("DB_USER", "postgres");
+    static final String PASS = env("DB_PASS", "1234");
+    static final int PORTA   = Integer.parseInt(env("PORTA", "9090"));
+
+    static final String BASE = """
+        SELECT c.id_chamado, c.titulo, s.nome AS status, cat.nome AS categoria,
+               p.nome AS prioridade, ps.nome AS solicitante, c.data_abertura
+        FROM chamado c
+        JOIN status_chamado s ON s.id_status = c.id_status
+        JOIN categoria cat ON cat.id_categoria = c.id_categoria
+        JOIN prioridade p ON p.id_prioridade = c.id_prioridade
+        JOIN pessoa ps ON ps.id_pessoa = c.id_solicitante
+        """;
+    static final String Q_CHAMADOS = BASE + " ORDER BY s.id_status, c.data_abertura";
+    static final String Q_MES = BASE + """
+         WHERE c.data_abertura >= make_date(?, ?, 1)
+           AND c.data_abertura <  make_date(?, ?, 1) + INTERVAL '1 month'
+         ORDER BY c.data_abertura
+        """;
+    static final String Q_RESUMO = """
+        SELECT s.nome AS status, COUNT(c.id_chamado) AS total
+        FROM status_chamado s LEFT JOIN chamado c ON c.id_status = s.id_status
+        GROUP BY s.id_status, s.nome ORDER BY s.id_status
+        """;
+    static final String Q_SOL = """
+        SELECT pe.id_pessoa, pe.nome, pe.email, pe.telefone, d.nome AS departamento
+        FROM solicitante so JOIN pessoa pe ON pe.id_pessoa = so.id_pessoa
+        JOIN departamento d ON d.id_departamento = so.id_departamento ORDER BY pe.nome
+        """;
+    static final String Q_ATE = """
+        SELECT pe.id_pessoa, pe.nome, pe.email, pe.telefone, a.turno
+        FROM atendente a JOIN pessoa pe ON pe.id_pessoa = a.id_pessoa ORDER BY pe.nome
+        """;
+    static final String Q_TEC = """
+        SELECT pe.id_pessoa, pe.nome, pe.email, pe.telefone, e.nome AS especialidade
+        FROM tecnico t JOIN pessoa pe ON pe.id_pessoa = t.id_pessoa
+        JOIN especialidade e ON e.id_especialidade = t.id_especialidade ORDER BY pe.nome
+        """;
+    static final String Q_DATAS = """
+        SELECT c.id_chamado, c.titulo, s.nome AS status, ps.nome AS solicitante,
+               pa.nome AS atendente, pt.nome AS tecnico,
+               c.data_abertura, c.data_atendimento, c.data_encerramento,
+               (c.data_atendimento - c.data_abertura)::text AS tempo_ate_atendimento,
+               (c.data_encerramento - c.data_atendimento)::text AS tempo_de_atendimento,
+               (c.data_encerramento - c.data_abertura)::text AS tempo_total
+        FROM chamado c
+        JOIN status_chamado s ON s.id_status = c.id_status
+        JOIN pessoa ps ON ps.id_pessoa = c.id_solicitante
+        JOIN pessoa pa ON pa.id_pessoa = c.id_atendente
+        LEFT JOIN pessoa pt ON pt.id_pessoa = c.id_tecnico
+        WHERE c.id_chamado = ?
+        """;
+    static final String Q_INTER = """
+        SELECT i.data_hora, ti.nome AS tipo, pt.nome AS tecnico, i.descricao
+        FROM interacao i
+        JOIN tipo_interacao ti ON ti.id_tipo_interacao = i.id_tipo_interacao
+        JOIN pessoa pt ON pt.id_pessoa = i.id_tecnico
+        WHERE i.id_chamado = ? ORDER BY i.data_hora
+        """;
+
+    static final String Q_CATS  = "SELECT id_categoria, nome FROM categoria ORDER BY nome";
+    static final String Q_PRIOS = "SELECT id_prioridade, nome FROM prioridade ORDER BY nivel";
+    static final String Q_NOVO = """
+        INSERT INTO chamado (titulo, descricao, id_solicitante, id_atendente,
+                             id_categoria, id_prioridade, id_status)
+        VALUES (?, ?, ?, ?, ?, ?, (SELECT id_status FROM status_chamado WHERE nome = 'Aberto'))
+        RETURNING id_chamado
+        """;
+
+    public static void main(String[] args) throws Exception {
+        HttpServer s = HttpServer.create(new InetSocketAddress(PORTA), 0);
+        s.createContext("/api/", Main::api);
+        s.createContext("/", Main::estatico);
+        s.start();
+        System.out.println("Help Desk em http://localhost:" + PORTA);
+    }
+
+    static String rota(String metodo, String p, Map<String, String> q) throws SQLException {
+        switch (p) {
+            case "/api/chamados":     return metodo.equals("POST") ? abrir(q) : sql(Q_CHAMADOS);
+            case "/api/categorias":   return sql(Q_CATS);
+            case "/api/prioridades":  return sql(Q_PRIOS);
+            case "/api/resumo":       return sql(Q_RESUMO);
+            case "/api/solicitantes": return sql(Q_SOL);
+            case "/api/atendentes":   return sql(Q_ATE);
+            case "/api/tecnicos":     return sql(Q_TEC);
+            case "/api/chamados-mes": {
+                int ano = Integer.parseInt(q.get("ano")), mes = Integer.parseInt(q.get("mes"));
+                if (mes < 1 || mes > 12) throw new NumberFormatException();
+                return sql(Q_MES, ano, mes, ano, mes);
+            }
+            case "/api/historico": {
+                int id = Integer.parseInt(q.get("id"));
+                return "{\"chamado\":" + sql(Q_DATAS, id) + ",\"interacoes\":" + sql(Q_INTER, id) + "}";
+            }
+            default: return null;
+        }
+    }
+
+    static void api(HttpExchange ex) throws IOException {
+        int code = 200; String json;
+        String metodo = ex.getRequestMethod();
+        try {
+            boolean post = metodo.equals("POST");
+            String entrada = post
+                ? new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)
+                : ex.getRequestURI().getRawQuery();
+            json = rota(metodo, ex.getRequestURI().getPath(), params(entrada));
+            if (json == null) { code = 404; json = erro("Rota não encontrada."); }
+            else if (post) code = 201;
+        } catch (NumberFormatException e) {
+            code = 400; json = erro("Parâmetro inválido ou ausente.");
+        } catch (IllegalArgumentException e) {
+            code = 400; json = erro(e.getMessage());
+        } catch (SQLException e) {
+            boolean dados = e.getSQLState() != null && e.getSQLState().startsWith("23");
+            code = dados ? 400 : 500;
+            json = erro((dados ? "Dados inválidos: " : "Falha no banco de dados: ") + e.getMessage());
+        } catch (Exception e) {
+            code = 500; json = erro("Falha no servidor: " + e.getMessage());
+        }
+        responder(ex, code, "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** H02/H03: abre o chamado com status 'Aberto'; a data de abertura é automática (DEFAULT). */
+    static String abrir(Map<String, String> f) throws SQLException {
+        String titulo = f.getOrDefault("titulo", "").trim();
+        String descricao = f.getOrDefault("descricao", "").trim();
+        if (titulo.isEmpty() || titulo.length() > 150 || descricao.isEmpty())
+            throw new IllegalArgumentException("Informe um título (até 150 caracteres) e uma descrição.");
+        String r = sql(Q_NOVO, titulo, descricao,
+            Integer.parseInt(f.get("id_solicitante")), Integer.parseInt(f.get("id_atendente")),
+            Integer.parseInt(f.get("id_categoria")), Integer.parseInt(f.get("id_prioridade")));
+        return r.substring(1, r.length() - 1); // {"id_chamado":N}
+    }
+
+    static String sql(String consulta, Object... prm) throws SQLException {
+        try (Connection c = DriverManager.getConnection(URL, USER, PASS);
+             PreparedStatement ps = c.prepareStatement(consulta)) {
+            for (int i = 0; i < prm.length; i++) ps.setObject(i + 1, prm[i]);
+            try (ResultSet rs = ps.executeQuery()) {
+                ResultSetMetaData m = rs.getMetaData();
+                StringBuilder b = new StringBuilder("[");
+                boolean primeira = true;
+                while (rs.next()) {
+                    if (!primeira) b.append(',');
+                    primeira = false;
+                    b.append('{');
+                    for (int i = 1; i <= m.getColumnCount(); i++) {
+                        if (i > 1) b.append(',');
+                        Object v = rs.getObject(i);
+                        b.append('"').append(m.getColumnLabel(i)).append("\":");
+                        if (v == null) b.append("null");
+                        else if (v instanceof Number) b.append(v);
+                        else b.append('"').append(esc(rs.getString(i))).append('"');
+                    }
+                    b.append('}');
+                }
+                return b.append(']').toString();
+            }
+        }
+    }
+
+    static void estatico(HttpExchange ex) throws IOException {
+        Path base = Paths.get("web").toAbsolutePath().normalize();
+        String p = ex.getRequestURI().getPath();
+        if (p.equals("/")) p = "/index.html";
+        Path f = base.resolve(p.substring(1)).normalize();
+        if (!f.startsWith(base) || !Files.isRegularFile(f)) {
+            responder(ex, 404, "text/plain; charset=utf-8", "Não encontrado".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        String tipo = p.endsWith(".css") ? "text/css" : p.endsWith(".js") ? "text/javascript" : "text/html";
+        responder(ex, 200, tipo + "; charset=utf-8", Files.readAllBytes(f));
+    }
+
+    static void responder(HttpExchange ex, int code, String tipo, byte[] corpo) throws IOException {
+        ex.getResponseHeaders().set("Content-Type", tipo);
+        ex.sendResponseHeaders(code, corpo.length);
+        try (OutputStream o = ex.getResponseBody()) { o.write(corpo); }
+    }
+
+    static Map<String, String> params(String raw) {
+        Map<String, String> m = new HashMap<>();
+        if (raw == null) return m;
+        for (String par : raw.split("&")) {
+            String[] kv = par.split("=", 2);
+            if (kv.length == 2) m.put(URLDecoder.decode(kv[0], StandardCharsets.UTF_8), URLDecoder.decode(kv[1], StandardCharsets.UTF_8));
+        }
+        return m;
+    }
+
+    static String erro(String msg) { return "{\"erro\":\"" + esc(String.valueOf(msg)) + "\"}"; }
+
+    static String esc(String s) {
+        StringBuilder b = new StringBuilder();
+        for (char c : s.toCharArray()) {
+            switch (c) {
+                case '"': b.append("\\\""); break;
+                case '\\': b.append("\\\\"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': break;
+                case '\t': b.append("\\t"); break;
+                default: b.append(c < 32 ? ' ' : c);
+            }
+        }
+        return b.toString();
+    }
+
+    static String env(String k, String padrao) { String v = System.getenv(k); return v == null ? padrao : v; }
+}
